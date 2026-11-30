@@ -14,21 +14,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with full history
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Verify Android SDK
         run: |
           set -e
-          echo "Checking Android SDK..."
-          echo "ANDROID_HOME=${ANDROID_HOME:-not set}"
-          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-not set}"
-
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 
           if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
-            echo "Searching common SDK locations..."
-
             for candidate in \
               /usr/local/lib/android/sdk \
               /usr/local/android/sdk \
@@ -43,13 +39,12 @@ jobs:
           fi
 
           if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
-            echo "ERROR: Android SDK could not be located."
-            echo "Runner environment:"
+            echo "ERROR: Android SDK not found"
             env | grep -E 'ANDROID|JAVA' || true
             exit 1
           fi
 
-          echo "Android SDK found at: $SDK"
+          echo "Android SDK: $SDK"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "$SDK/platform-tools" >> "$GITHUB_PATH"
@@ -62,8 +57,13 @@ jobs:
           latest_file=""
           latest_commit=0
 
+          echo "Source archive candidates:"
+
           while IFS= read -r file; do
             commit_time="$(git log -1 --format=%ct -- "$file")"
+            commit_date="$(date -u -d "@$commit_time" '+%Y-%m-%d %H:%M UTC')"
+
+            echo "$commit_date | $file"
 
             if [ "$commit_time" -gt "$latest_commit" ]; then
               latest_commit="$commit_time"
@@ -76,12 +76,12 @@ jobs:
           )
 
           if [ -z "$latest_file" ]; then
-            echo "ERROR: No Alpha-3 source ZIP found."
-            ls -lah
+            echo "ERROR: No Alpha-3 ZIP found."
             exit 1
           fi
 
-          echo "Selected archive: $latest_file"
+          echo ""
+          echo "SELECTED SOURCE: $latest_file"
           ls -lh "$latest_file"
           sha256sum "$latest_file"
 
@@ -107,7 +107,7 @@ jobs:
             exit 1
           fi
 
-          echo "Android project: $PROJECT_DIR"
+          echo "PROJECT: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
@@ -118,11 +118,9 @@ jobs:
             exit 1
           fi
 
-      - name: Verify source and app version
+      - name: Inspect source version
         run: |
           set -euo pipefail
-
-          echo "Source project: $project_dir"
 
           GRADLE_FILE="$project_dir/app/build.gradle.kts"
 
@@ -130,18 +128,19 @@ jobs:
             GRADLE_FILE="$project_dir/app/build.gradle"
           fi
 
-          echo "App Gradle file:"
+          echo "APP VERSION:"
           grep -E 'versionCode|versionName' "$GRADLE_FILE" || true
 
-          echo "Android source files:"
-          find "$project_dir/app/src/main" -type f | head -50
+          echo ""
+          echo "SOURCE FILES:"
+          find "$project_dir/app/src/main" -type f | head -60
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install backend test dependencies
+      - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
           pip install pytest
@@ -151,17 +150,16 @@ jobs:
           set -euo pipefail
 
           BACKEND_DIR="$(
-            find "$project_dir" -maxdepth 4 \
+            find "$project_dir" -maxdepth 5 \
               -type d -name backend | head -1
           )"
 
           if [ -n "$BACKEND_DIR" ]; then
-            echo "Testing backend: $BACKEND_DIR"
+            echo "Backend: $BACKEND_DIR"
             cd "$BACKEND_DIR"
             PYTHONPATH=. pytest -q
           else
-            echo "Backend directory not found."
-            echo "Skipping backend tests."
+            echo "No backend directory found; skipping tests."
           fi
 
       - name: Setup Java
@@ -176,24 +174,19 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Verify Android SDK for Gradle
+      - name: Verify Android SDK
         run: |
           set -euo pipefail
 
           echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
-
           test -d "$ANDROID_HOME"
           test -d "$ANDROID_HOME/platforms"
 
-          echo "Installed SDK platforms:"
           ls -1 "$ANDROID_HOME/platforms"
 
-      - name: Show Media3 dependencies
+      - name: Check Media3 dependencies
         working-directory: ${{ env.project_dir }}
         run: |
-          set -euo pipefail
-
           gradle --no-daemon \
             :app:dependencies \
             --configuration debugCompileClasspath \
@@ -202,24 +195,23 @@ jobs:
           grep -i "androidx.media3" \
             media3-dependencies.txt || true
 
-      - name: Build debug APK
+      - name: Build APK
         working-directory: ${{ env.project_dir }}
         run: |
           gradle --no-daemon --stacktrace \
             :app:assembleDebug
 
-      - name: Verify APK and version
+      - name: Verify APK
         run: |
           set -euo pipefail
 
           APK="$project_dir/app/build/outputs/apk/debug/app-debug.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "ERROR: APK was not generated."
+            echo "ERROR: APK missing."
             exit 1
           fi
 
-          echo "APK successfully generated:"
           ls -lh "$APK"
           sha256sum "$APK"
 
@@ -229,7 +221,6 @@ jobs:
             GRADLE_FILE="$project_dir/app/build.gradle"
           fi
 
-          echo "APK source version:"
           grep -E 'versionCode|versionName' \
             "$GRADLE_FILE" || true
 
@@ -240,13 +231,12 @@ jobs:
           path: ${{ env.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
 
-      - name: Upload build diagnostics
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ClipForge-build-diagnostics
           path: |
-            media3-dependencies.txt
             ${{ env.project_dir }}/app/build/reports/
           if-no-files-found: ignore
           retention-days: 7
